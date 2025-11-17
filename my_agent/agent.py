@@ -1,20 +1,23 @@
 from google.adk.agents.llm_agent import Agent
+from google.adk.a2a.utils.agent_to_a2a import to_a2a
+from a2a.types import AgentCard
 
 from typing import List
 import re
-
-import bibtexparser
-import re
 import json
 
+import bibtexparser
 import requests
 from bs4 import BeautifulSoup
-
-from google.adk.a2a.utils.agent_to_a2a import to_a2a
 import uvicorn
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 def search_academic_api(query: str) -> str:
+    """Search for academic papers using Semantic Scholar and arXiv APIs."""
     results = {
         "query": query,
         "found_in": None,
@@ -48,27 +51,32 @@ def search_academic_api(query: str) -> str:
             for entry in entries[1:]:
                 title_start = entry.find("<title>") + 7
                 title_end = entry.find("</title>")
-                title = entry[title_start:title_end].strip()
+                title = entry[title_start:title_end].strip() if title_end > title_start else "No title"
 
                 link_start = entry.find("<id>") + 4
                 link_end = entry.find("</id>")
-                link = entry[link_start:link_end].strip()
+                link = entry[link_start:link_end].strip() if link_end > link_start else ""
 
-                papers.append({"title": title, "url": link})
-            results["found_in"] = "arXiv"
-            results["papers"] = papers
-            results["status"] = "ok"
-            return json.dumps(results, indent=2)
+                if title and link:
+                    papers.append({"title": title, "url": link})
+            
+            if papers:
+                results["found_in"] = "arXiv"
+                results["papers"] = papers
+                results["status"] = "ok"
+                return json.dumps(results, indent=2)
     except Exception as e:
         results["status"] = f"error_arxiv: {e}"
 
-    
+    # Return not_found if neither API worked
+    return json.dumps(results, indent=2)
+
 
 def search_reference_online(query: str) -> str:
+    """Search for references online using Google search."""
     headers = {"User-Agent": "Mozilla/5.0"}
     search_url = f"https://www.google.com/search?q={query}+filetype:pdf"
-    response = requests.get(search_url, headers=headers)
-
+    
     results = {
         "query": query,
         "links_found": [],
@@ -76,24 +84,32 @@ def search_reference_online(query: str) -> str:
         "status": "ok"
     }
 
-    if response.status_code != 200:
-        results["status"] = f"error: HTTP {response.status_code}"
-        return json.dumps(results, indent=2)
+    try:
+        response = requests.get(search_url, headers=headers, timeout=10)
+        
+        if response.status_code != 200:
+            results["status"] = f"error: HTTP {response.status_code}"
+            return json.dumps(results, indent=2)
 
-    soup = BeautifulSoup(response.text, "html.parser")
-    for a_tag in soup.find_all("a", href=True):
-        href = a_tag["href"]
-        if "http" in href and not href.startswith("/"):
-            results["links_found"].append(href)
-            if href.lower().endswith(".pdf") or "pdf" in href.lower():
-                results["pdf_links"].append(href)
+        soup = BeautifulSoup(response.text, "html.parser")
+        for a_tag in soup.find_all("a", href=True):
+            href = a_tag["href"]
+            if "http" in href and not href.startswith("/"):
+                results["links_found"].append(href)
+                if href.lower().endswith(".pdf") or "pdf" in href.lower():
+                    results["pdf_links"].append(href)
 
-    if not results["links_found"]:
-        results["status"] = "no_results"
+        if not results["links_found"]:
+            results["status"] = "no_results"
+    
+    except Exception as e:
+        results["status"] = f"error: {e}"
 
     return json.dumps(results, indent=2)
 
+
 def validate_reference_format(reference_text: str) -> str:
+    """Validate and identify the format of a reference."""
     result = {
         "detected_format": None,
         "is_valid": False,
@@ -101,6 +117,7 @@ def validate_reference_format(reference_text: str) -> str:
         "fields": {}
     }
 
+    # Try to parse as BibTeX
     try:
         bib_data = bibtexparser.loads(reference_text)
         if bib_data.entries:
@@ -111,6 +128,7 @@ def validate_reference_format(reference_text: str) -> str:
     except Exception as e:
         result["errors"].append(str(e))
 
+    # Check for APA or MLA patterns
     apa_pattern = r"\([A-Z][a-z]+, \d{4}\)"
     mla_pattern = r"[A-Z][a-z]+, [A-Z][a-z]+\. .+\d{4}\."
     
@@ -125,7 +143,9 @@ def validate_reference_format(reference_text: str) -> str:
 
     return json.dumps(result, indent=2)
 
+
 def extract_links(input_text: str) -> List[str]:
+    """Extract all HTTP/HTTPS links from text."""
     return re.findall(r'https?://\S+', input_text)
 
 
@@ -151,12 +171,24 @@ root_agent = Agent(
     model='gemini-2.5-flash',
     name='root_agent',
     instruction=REFERENCE_AGENT_ROLE,
-    tools=[extract_links, search_academic_api, validate_reference_format],
+    tools=[extract_links, search_academic_api, search_reference_online, validate_reference_format],
 )
 
-#adk run my_agent
+
+# A2A Server Configuration
+card = AgentCard(
+    name="reference_agent",
+    url="http://localhost:8001",
+    description="Verify if the reference or citation matches the source content.",
+    version="1.0.0",
+    capabilities={},
+    skills=[],
+    defaultInputModes=["text/plain"],
+    defaultOutputModes=["text/plain"], 
+    supportsAuthenticatedExtendedCard=False,
+)
+
+a2a_app = to_a2a(root_agent, port=8001, agent_card=card)
 
 if __name__ == "__main__":
-    app = to_a2a(root_agent)
-    uvicorn.run(app, host="0.0.0.0", port=8081)
-
+    uvicorn.run(a2a_app, host="0.0.0.0", port=8001)
